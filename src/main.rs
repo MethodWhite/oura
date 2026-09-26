@@ -18,7 +18,25 @@ use events::EventLogger;
 use mcp::McpServer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+fn update_check_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
 fn spawn_update_checker() {
+    // Installed local MCP clients do not fetch from the source remote unless opted in.
+    // The owner can still run the explicit `oura_update` tool manually.
+    let enable_value = std::env::var_os("OURA_ENABLE_UPDATE_CHECK");
+    if !update_check_enabled(enable_value.as_deref()) {
+        return;
+    }
+
     let project = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if !project.join(".git").exists() {
         return;
@@ -140,4 +158,21 @@ async fn main() -> anyhow::Result<()> {
     // engine.shutdown().await;  // McpServer owns engine, cleanup on drop
     tracing::info!("Oura server shut down gracefully");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::update_check_enabled;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn startup_update_check_is_opt_in() {
+        assert!(!update_check_enabled(None));
+        for value in ["", "0", "false", "no", "off"] {
+            assert!(!update_check_enabled(Some(OsStr::new(value))));
+        }
+        for value in ["1", "true", "yes", "on", "TRUE"] {
+            assert!(update_check_enabled(Some(OsStr::new(value))));
+        }
+    }
 }

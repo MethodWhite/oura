@@ -152,12 +152,12 @@ impl McpServer {
         let tools = vec![
             McpToolDefinition {
                 name: "oura_start_loop".into(),
-                description: "Start a new iteration loop to achieve a specific goal. Use manual=true to drive iterations yourself via oura_iterate.".into(),
-                input_schema: json!({"type": "object", "properties": {"goal": { "type": "string", "description": "The goal to achieve" }, "maxIterations": { "type": "integer", "description": "Maximum iterations (default: 20)", "default": 20 }, "manual": { "type": "boolean", "description": "Manual mode: you call oura_iterate for each step (default: false)", "default": false } }, "required": ["goal"]}),
+                description: "Start a feedback loop for a goal label. Automatic mode runs configured checks, which may execute local commands, and reports feedback and scores only; it does not generate refactors or edit source files. Manual mode waits for the caller to request each check and apply any desired edits separately.".into(),
+                input_schema: json!({"type": "object", "properties": {"goal": { "type": "string", "description": "label to record for this feedback loop; it is not interpreted to generate or apply changes" }, "maxIterations": { "type": "integer", "description": "maximum automatic feedback checks (default: 20)", "default": 20 }, "manual": { "type": "boolean", "description": "use caller-driven checks and edits between oura_iterate calls; default false runs automatic feedback-only checks", "default": false } }, "required": ["goal"]}),
             },
             McpToolDefinition {
                 name: "oura_iterate".into(),
-                description: "Execute a single iteration step manually (use after oura_start_loop with manual=true)".into(),
+                description: "Run one configured feedback check for a manual loop and return its findings and score. Checks may execute local commands. The caller is responsible for any edits between checks; Oura does not apply them.".into(),
                 input_schema: json!({"type": "object", "properties": {}}),
             },
             McpToolDefinition {
@@ -172,7 +172,7 @@ impl McpServer {
             },
             McpToolDefinition {
                 name: "oura_results".into(),
-                description: "Get accumulated results from all iterations".into(),
+                description: "Get accumulated feedback and scores from loop iterations; results do not include generated or applied code changes.".into(),
                 input_schema: json!({"type": "object", "properties": {"iteration": { "type": "number", "description": "Specific iteration to view (omit or 0 for all)" }}}),
             },
             McpToolDefinition {
@@ -192,22 +192,22 @@ impl McpServer {
             },
             McpToolDefinition {
                 name: "oura_analyze_security".into(),
-                description: "Run security audit on specified files (pass at least one file, or you get an empty report)".into(),
+                description: "Scan specified files and report security findings without modifying them. Pass at least one file.".into(),
                 input_schema: json!({"type": "object", "properties": {"files": { "type": "array", "items": { "type": "string" }, "description": "Files to scan (pass at least one)" }}}),
             },
             McpToolDefinition {
                 name: "oura_analyze_code".into(),
-                description: "Analyze code for clean code violations (pass at least one file)".into(),
+                description: "Scan specified files and report code-style findings and suggestions without refactoring them. Pass at least one file.".into(),
                 input_schema: json!({"type": "object", "properties": {"files": { "type": "array", "items": { "type": "string" }, "description": "Files to analyze (pass at least one)" }}}),
             },
             McpToolDefinition {
                 name: "oura_check_integrity".into(),
-                description: "Check code integrity — always passes (baseline comparison not yet implemented)".into(),
+                description: "Placeholder: report that integrity checks are unavailable; baseline comparison is not implemented.".into(),
                 input_schema: json!({"type": "object", "properties": {}}),
             },
             McpToolDefinition {
                 name: "oura_guard_destructive".into(),
-                description: "[PLACEHOLDER] Acknowledge destructive operation guard (actual scanning not yet implemented)".into(),
+                description: "Placeholder only: destructive-operation scanning and blocking are not implemented.".into(),
                 input_schema: json!({"type": "object", "properties": {}}),
             },
             McpToolDefinition {
@@ -252,7 +252,7 @@ impl McpServer {
             },
             McpToolDefinition {
                 name: "oura_connector".into(),
-                description: "Call a tool on an external MCP server (e.g. Synapsis) via HTTP or QUIC. Used for cross-server synergy — call this manually or configure [connector] in config for auto-call during iteration.".into(),
+                description: "Call a named tool on an external MCP server via HTTP or QUIC. This executes the remote tool; configure [connector] to call named tools during feedback collection.".into(),
                 input_schema: json!({"type": "object", "properties": {"tool": { "type": "string", "description": "Name of the tool to call on the external server" }, "transport": { "type": "string", "description": "Transport protocol: 'http' (default) or 'quic'", "default": "http" }, "server_url": { "type": "string", "description": "HTTP URL (only for transport=http)", "default": "http://localhost:7438" }, "host": { "type": "string", "description": "QUIC host (only for transport=quic)", "default": "127.0.0.1" }, "port": { "type": "number", "description": "QUIC port (only for transport=quic)", "default": 7439 }, "arguments": { "type": "object", "description": "Arguments for the tool" }, "endpoint": { "type": "string", "description": "HTTP endpoint path (default: /message)", "default": "/message" }}, "required": ["tool"]}),
             },
         ];
@@ -291,5 +291,101 @@ impl McpServer {
             "oura_working_dir" => self.cmd_working_dir(id, &args),
             _ => self.err(id, -32602, format!("Unknown tool: {}", name)),
         }
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use crate::config::{ConnectorConfig, LoopEngineConfig};
+    use serde_json::json;
+
+    fn feedback_only_server() -> McpServer {
+        let config = LoopEngineConfig {
+            feedback_sources: Vec::new(),
+            ..LoopEngineConfig::default()
+        };
+        McpServer::new(LoopEngine::new(&config, &ConnectorConfig::default()))
+    }
+
+    fn response_text(response: &JsonRpcResponse) -> &str {
+        response
+            .result
+            .as_ref()
+            .and_then(|result| result["content"][0]["text"].as_str())
+            .expect("tool response should contain text")
+    }
+
+    #[test]
+    fn loop_tool_schema_explains_feedback_only_contract() {
+        let server = feedback_only_server();
+        let response = server.handle_tools_list(json!(1));
+        let tools = response.result.as_ref().unwrap()["tools"]
+            .as_array()
+            .unwrap();
+        let start = tools
+            .iter()
+            .find(|tool| tool["name"] == "oura_start_loop")
+            .unwrap();
+        let description = start["description"].as_str().unwrap();
+        assert!(description.contains("reports feedback and scores only"));
+        assert!(description.contains("does not generate refactors or edit source files"));
+        assert!(description.contains("may execute local commands"));
+
+        let goal = &start["inputSchema"]["properties"]["goal"]["description"];
+        assert!(goal.as_str().unwrap().contains("label to record"));
+        let manual = &start["inputSchema"]["properties"]["manual"];
+        assert_eq!(manual["default"], false);
+        assert!(manual["description"]
+            .as_str()
+            .unwrap()
+            .contains("caller-driven checks and edits"));
+
+        let iterate = tools
+            .iter()
+            .find(|tool| tool["name"] == "oura_iterate")
+            .unwrap();
+        assert!(iterate["description"]
+            .as_str()
+            .unwrap()
+            .contains("caller is responsible for any edits"));
+
+        let guard = tools
+            .iter()
+            .find(|tool| tool["name"] == "oura_guard_destructive")
+            .unwrap();
+        assert!(guard["description"]
+            .as_str()
+            .unwrap()
+            .contains("scanning and blocking are not implemented"));
+    }
+
+    #[tokio::test]
+    async fn start_loop_output_names_feedback_only_and_manual_modes() {
+        let mut automatic = feedback_only_server();
+        let response = automatic
+            .cmd_start_loop(json!(1), &json!({"goal": "check status"}))
+            .await;
+        assert!(response_text(&response).contains("automatic feedback-only"));
+        assert!(response_text(&response).contains("does not generate or apply source edits"));
+        automatic.engine.shutdown().await;
+
+        let mut manual = feedback_only_server();
+        let response = manual
+            .cmd_start_loop(json!(2), &json!({"goal": "check status", "manual": true}))
+            .await;
+        assert!(response_text(&response).contains("manual feedback"));
+        assert!(response_text(&response).contains("caller controls edits between checks"));
+        manual.engine.shutdown().await;
+    }
+
+    #[test]
+    fn destructive_guard_tool_reports_that_it_is_a_placeholder() {
+        let server = feedback_only_server();
+        let response = server.cmd_guard_destructive(json!(1), &json!({}));
+        assert!(response_text(&response).contains("scanning and blocking are not implemented"));
+
+        let integrity = server.cmd_check_integrity(json!(2));
+        assert!(response_text(&integrity).contains("baseline comparison is not implemented"));
     }
 }

@@ -16,10 +16,20 @@ impl McpServer {
 
         match self.engine.start(goal, manual, max_iter).await {
             Ok(state) => {
-                let mode = if manual { "manual" } else { "autonomous" };
+                let (mode, contract) = if manual {
+                    (
+                        "manual feedback",
+                        "Configured checks may run local commands; the caller controls edits between checks, and Oura does not apply them.",
+                    )
+                } else {
+                    (
+                        "automatic feedback-only",
+                        "Configured checks may run local commands; Oura does not generate or apply source edits.",
+                    )
+                };
                 let msg = format!(
-                    "Loop started in {} mode: {}\nLoop ID: {}\nStatus: {}",
-                    mode, goal, state.id, state.status
+                    "Loop started in {} mode: {}\nLoop ID: {}\nStatus: {}\n{}",
+                    mode, goal, state.id, state.status, contract
                 );
                 self.ok(id, json!({ "content": Self::text_content(msg) }))
             }
@@ -329,7 +339,7 @@ impl McpServer {
 
     pub(super) fn cmd_guard_destructive(&self, id: Value, _args: &Value) -> JsonRpcResponse {
         self.ok(id, json!({ "content": Self::text_content(
-            "Destructive query guard active: all DROP/DELETE/TRUNCATE/ALTER operations require explicit confirmation with backup verification".into())
+            "Placeholder only: destructive-operation scanning and blocking are not implemented.".into())
         }))
     }
 
@@ -556,6 +566,65 @@ impl McpServer {
                 behind_count, default_branch
             ));
             if apply {
+                let status = tokio::process::Command::new("git")
+                    .args(["status", "--porcelain", "--untracked-files=normal"])
+                    .current_dir(project_dir)
+                    .output()
+                    .await;
+                match status {
+                    Ok(output) if output.status.success() && output.stdout.is_empty() => {}
+                    Ok(output) if output.status.success() => {
+                        report.push_str(
+                            "Update blocked: working tree has local or untracked changes; preserve and review them before updating.\n",
+                        );
+                        return self.ok(id, json!({ "content": Self::text_content(report) }));
+                    }
+                    Ok(output) => {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        report
+                            .push_str(&format!("Update blocked: git status failed: {}\n", stderr));
+                        return self.ok(id, json!({ "content": Self::text_content(report) }));
+                    }
+                    Err(e) => {
+                        report.push_str(&format!("Update blocked: git status failed: {}\n", e));
+                        return self.ok(id, json!({ "content": Self::text_content(report) }));
+                    }
+                }
+
+                let upstream = tokio::process::Command::new("git")
+                    .args([
+                        "rev-parse",
+                        "--abbrev-ref",
+                        "--symbolic-full-name",
+                        "@{upstream}",
+                    ])
+                    .current_dir(project_dir)
+                    .output()
+                    .await;
+                let expected_upstream = format!("origin/{}", default_branch);
+                match upstream {
+                    Ok(output)
+                        if output.status.success()
+                            && String::from_utf8_lossy(&output.stdout).trim()
+                                == expected_upstream => {}
+                    Ok(output) => {
+                        let actual = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                        report.push_str(&format!(
+                            "Update blocked: expected upstream {}, found {}.\n",
+                            expected_upstream,
+                            if actual.is_empty() { "none" } else { &actual }
+                        ));
+                        return self.ok(id, json!({ "content": Self::text_content(report) }));
+                    }
+                    Err(e) => {
+                        report.push_str(&format!(
+                            "Update blocked: could not verify upstream: {}\n",
+                            e
+                        ));
+                        return self.ok(id, json!({ "content": Self::text_content(report) }));
+                    }
+                }
+
                 report.push_str("Applying update...\n");
                 match run_command_timeout(&["git", "pull", "--ff-only"], project_dir, 30).await {
                     Ok(output) if output.status.success() => report.push_str("Git pull OK.\n"),

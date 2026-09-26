@@ -101,11 +101,11 @@ convergence_threshold = 90.0
 feedback_sources = ["test", "lint"]
 
 [github]
-enabled = true
+enabled = false
 default_owner = "MethodWhite"
 default_repo = "my-project"
-auto_commit = true
-auto_pr = true
+auto_commit = false
+auto_pr = false
 
 # [synapsis]  # Optional: uncomment for Synapsis integration (separate project)
 # enabled = true

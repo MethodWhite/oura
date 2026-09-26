@@ -11,6 +11,7 @@ type DangerousPattern = (
     &'static str,
     &'static str,
     &'static [&'static str],
+    Option<&'static str>,
 );
 
 const DANGEROUS_PATTERNS: &[DangerousPattern] = &[
@@ -21,6 +22,7 @@ const DANGEROUS_PATTERNS: &[DangerousPattern] = &[
         "Dangerous rm -rf execution detected via command execution function",
         "Use safe file deletion with proper path validation",
         &["js", "php", "py"],
+        None,
     ),
     (
         "dangerous_query",
@@ -29,14 +31,16 @@ const DANGEROUS_PATTERNS: &[DangerousPattern] = &[
         "DROP TABLE/DATABASE query detected",
         "Use migrations with automatic backup; never DROP in production code",
         &["js", "ts", "py", "go", "rs"],
+        None,
     ),
     (
         "dangerous_query",
         "high",
-        r#"(?i)db\.(?:exec(?:ute)?|query|run)\s*\(\s*['"`]\s*DELETE\s+(?!FROM\s+\()"#,
+        r#"(?i)db\.(?:exec(?:ute)?|query|run)\s*\(\s*['"`]\s*DELETE\s+"#,
         "DELETE query without WHERE may delete all rows",
         "Always specify WHERE clause or use safe migration patterns",
         &["js", "ts", "py", "go"],
+        Some(r"(?i)^FROM\s+\("),
     ),
     (
         "dangerous_query",
@@ -45,14 +49,16 @@ const DANGEROUS_PATTERNS: &[DangerousPattern] = &[
         "TRUNCATE detected - irreversible data loss",
         "Use DELETE with condition or backup first",
         &["sql"],
+        None,
     ),
     (
         "unsafe_deserialization",
         "high",
-        r#"(?<!\w)(?:eval|JSON\.parse)\s*\(\s*(?:request|req|body|data|input|userInput)"#,
+        r#"\b(?:eval|JSON\.parse)\s*\(\s*(?:request|req|body|data|input|userInput)"#,
         "eval() of user input - arbitrary code execution risk",
         "Avoid eval(); use safe parsers",
         &["js", "ts"],
+        None,
     ),
     (
         "xss",
@@ -61,6 +67,7 @@ const DANGEROUS_PATTERNS: &[DangerousPattern] = &[
         "innerHTML assignment - XSS vulnerability",
         "Use textContent or sanitize with DOMPurify",
         &["js", "ts", "html"],
+        None,
     ),
     (
         "sql_injection",
@@ -69,6 +76,7 @@ const DANGEROUS_PATTERNS: &[DangerousPattern] = &[
         "Raw SQL query - possible SQL injection",
         "Use parameterized queries or prepared statements",
         &["js", "ts", "py", "go", "java", "php"],
+        None,
     ),
     (
         "insecure_crypto",
@@ -77,6 +85,7 @@ const DANGEROUS_PATTERNS: &[DangerousPattern] = &[
         "MD5/SHA-1 hash usage - cryptographically broken",
         "Use SHA-256 or higher",
         &["js", "ts", "py", "rs"],
+        None,
     ),
     (
         "path_traversal",
@@ -85,6 +94,7 @@ const DANGEROUS_PATTERNS: &[DangerousPattern] = &[
         "Path traversal pattern in file operations",
         "Use path.resolve() with allowlist-based path validation",
         &["js", "ts", "py", "go", "rs"],
+        None,
     ),
 ];
 
@@ -95,6 +105,7 @@ struct CompiledPattern {
     description: &'static str,
     recommendation: &'static str,
     langs: &'static [&'static str],
+    exclude_followed_by: Option<Regex>,
 }
 
 fn compiled_patterns() -> &'static [CompiledPattern] {
@@ -103,28 +114,54 @@ fn compiled_patterns() -> &'static [CompiledPattern] {
         DANGEROUS_PATTERNS
             .iter()
             .filter_map(
-                |(type_, severity, pattern, description, recommendation, langs)| {
-                    match regex::Regex::new(pattern) {
-                        Ok(regex) => Some(CompiledPattern {
-                            type_,
-                            severity,
-                            regex,
-                            description,
-                            recommendation,
-                            langs,
-                        }),
+                |(type_, severity, pattern, description, recommendation, langs, exclusion)| {
+                    let regex = match Regex::new(pattern) {
+                        Ok(regex) => regex,
                         Err(e) => {
                             eprintln!(
                                 "[Oura] Warning: failed to compile security pattern '{}': {}",
                                 type_, e
                             );
-                            None
+                            return None;
                         }
-                    }
+                    };
+                    let exclude_followed_by = match exclusion {
+                        Some(pattern) => match Regex::new(pattern) {
+                            Ok(regex) => Some(regex),
+                            Err(e) => {
+                                eprintln!(
+                                    "[Oura] Warning: failed to compile security exclusion for '{}': {}",
+                                    type_, e
+                                );
+                                return None;
+                            }
+                        },
+                        None => None,
+                    };
+
+                    Some(CompiledPattern {
+                        type_,
+                        severity,
+                        regex,
+                        description,
+                        recommendation,
+                        langs,
+                        exclude_followed_by,
+                    })
                 },
             )
             .collect()
     })
+}
+
+impl CompiledPattern {
+    fn is_match(&self, text: &str) -> bool {
+        self.regex.find_iter(text).any(|matched| {
+            self.exclude_followed_by
+                .as_ref()
+                .is_none_or(|exclusion| !exclusion.is_match(&text[matched.end()..]))
+        })
+    }
 }
 
 impl SecurityAuditor {
@@ -163,15 +200,15 @@ impl SecurityAuditor {
 
             let lines: Vec<&str> = content.lines().collect();
 
-            for CompiledPattern {
-                type_,
-                severity,
-                regex,
-                description,
-                recommendation,
-                langs,
-            } in compiled
-            {
+            for pattern in compiled {
+                let CompiledPattern {
+                    type_,
+                    severity,
+                    description,
+                    recommendation,
+                    langs,
+                    ..
+                } = pattern;
                 // Skip pattern if its language list doesn't match the file extension
                 let ext_match = |ext: &str, langs: &[&str]| -> bool {
                     let mapped = match ext {
@@ -194,7 +231,7 @@ impl SecurityAuditor {
                 }
 
                 for (i, line) in lines.iter().enumerate() {
-                    if regex.is_match(line) {
+                    if pattern.is_match(line) {
                         entries.push(SecurityAuditEntry {
                             type_: type_.to_string(),
                             severity: severity.to_string(),
@@ -272,7 +309,10 @@ impl AntiDeletionGuard {
     }
 
     pub fn check_integrity(&self) -> Result<String, String> {
-        Ok("Integrity check passed: no baseline violations detected (baseline system not yet implemented in Rust version)".into())
+        Ok(
+            "Integrity check unavailable: baseline comparison is not implemented in this version."
+                .into(),
+        )
     }
 }
 
@@ -286,6 +326,42 @@ mod tests {
     fn test_security_auditor_creation() {
         let auditor = SecurityAuditor::new();
         let _ = auditor;
+    }
+
+    #[test]
+    fn all_security_patterns_compile_without_lookaround() {
+        assert_eq!(compiled_patterns().len(), DANGEROUS_PATTERNS.len());
+        assert!(DANGEROUS_PATTERNS.iter().all(|(_, _, pattern, ..)| {
+            !pattern.contains("(?=")
+                && !pattern.contains("(?!")
+                && !pattern.contains("(?<=")
+                && !pattern.contains("(?<!")
+        }));
+    }
+
+    #[test]
+    fn delete_pattern_preserves_subquery_exclusion() {
+        let pattern = compiled_patterns()
+            .iter()
+            .find(|pattern| {
+                pattern.type_ == "dangerous_query" && pattern.exclude_followed_by.is_some()
+            })
+            .unwrap();
+
+        assert!(pattern.is_match("db.execute('DELETE FROM users')"));
+        assert!(!pattern.is_match("db.execute('DELETE FROM (SELECT id FROM users)')"));
+    }
+
+    #[test]
+    fn unsafe_deserialization_preserves_word_boundary() {
+        let pattern = compiled_patterns()
+            .iter()
+            .find(|pattern| pattern.type_ == "unsafe_deserialization")
+            .unwrap();
+
+        assert!(pattern.is_match("eval(userInput)"));
+        assert!(pattern.is_match("JSON.parse(request.body)"));
+        assert!(!pattern.is_match("someeval(userInput)"));
     }
 
     #[test]
@@ -384,6 +460,8 @@ mod tests {
         let guard = AntiDeletionGuard::new();
         let result = guard.check_integrity();
         assert!(result.is_ok());
-        assert!(result.unwrap().contains("passed"));
+        let message = result.unwrap();
+        assert!(message.contains("unavailable"));
+        assert!(message.contains("not implemented"));
     }
 }
