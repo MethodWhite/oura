@@ -1,0 +1,66 @@
+version: 2.1
+
+executors:
+  rust:
+    docker:
+      - image: cimg/rust:1.98.1
+    resource_class: medium
+  msrv:
+    docker:
+      - image: cimg/rust:1.86.0
+    resource_class: medium
+
+jobs:
+  test:
+    executor: rust
+    environment:
+      CARGO_TERM_COLOR: always
+    steps:
+      - checkout
+      - run: cargo test
+
+  fmt:
+    executor: rust
+    steps:
+      - checkout
+      - run: rustup component add rustfmt
+      - run: cargo fmt -- --check
+
+  clippy:
+    executor: rust
+    steps:
+      - checkout
+      - run: rustup component add clippy
+      - run: cargo clippy --all-targets
+
+  msrv:
+    executor: msrv
+    steps:
+      - checkout
+      - run: cargo check
+
+  security:
+    executor: rust
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - cargo-security-tools-v1-
+      - run:
+          name: Install cargo-audit
+          command: |
+            command -v cargo-audit >/dev/null 2>&1 || cargo install cargo-audit --locked
+      - save_cache:
+          key: cargo-security-tools-v1-{{ checksum "Cargo.lock" }}
+          paths:
+            - ~/.cargo/bin
+      - run: cargo audit
+
+workflows:
+  ci:
+    jobs:
+      - test
+      - fmt
+      - clippy
+      - msrv
+      - security
